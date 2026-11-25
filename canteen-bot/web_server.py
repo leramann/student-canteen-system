@@ -59,24 +59,16 @@ def _decimal_json(value):
     return float(value) if isinstance(value, Decimal) else value
 
 
-def fetch_menu_from_db(available_only: bool = True) -> list[dict]:
-    where = "WHERE mi.is_available = 1" if available_only else ""
-    with _db_connect() as conn, conn.cursor() as cursor:
-        cursor.execute(
-            f"""SELECT mi.item_id AS id, mi.category_id, c.title AS category, mi.name,
-                       mi.description, mi.price, mi.avg_prep_time_mins,
-                       mi.is_available, mi.image_id AS image_url
-                FROM menu_items mi
-                JOIN categories c ON c.category_id = mi.category_id
-                {where}
-                ORDER BY c.category_id, mi.name"""
-        )
-        rows = cursor.fetchall()
-    for row in rows:
-        row["price"] = float(row["price"])
-        row["avg_prep_time_mins"] = int(row["avg_prep_time_mins"] or 5)
-        row["is_available"] = bool(row["is_available"])
-    return rows
+def fetch_menu_from_db():
+    # ВРЕМЕННАЯ ЗАГЛУШКА для работы на сервере Amvera (пока нет облачной БД)
+    return [
+        {"id": 1, "category": "Первые блюда", "name": "Борщ", "description": "Классический с говядиной", "price": 150, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 320},
+        {"id": 2, "category": "Первые блюда", "name": "Суп-лапша", "description": "Куриный бульон", "price": 120, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 210},
+        {"id": 3, "category": "Вторые блюда", "name": "Плов", "description": "Со свининой и морковью", "price": 180, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 420},
+        {"id": 4, "category": "Вторые блюда", "name": "Котлета по-киевски", "description": "С картофельным пюре", "price": 220, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 480},
+        {"id": 5, "category": "Напитки", "name": "Компот", "description": "Из сухофруктов", "price": 50, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 90},
+        {"id": 6, "category": "Десерты", "name": "Сырники", "description": "Со сгущёнкой", "price": 130, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 340},
+    ]
 
 
 def verify_telegram_init_data(init_data: str) -> dict:
