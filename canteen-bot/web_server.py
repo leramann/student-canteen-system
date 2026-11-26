@@ -60,15 +60,16 @@ def _decimal_json(value):
 
 
 def fetch_menu_from_db():
-    # ВРЕМЕННАЯ ЗАГЛУШКА для работы на сервере Amvera (пока нет облачной БД)
-    return [
-        {"id": 1, "category": "Первые блюда", "name": "Борщ", "description": "Классический с говядиной", "price": 150, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 320},
-        {"id": 2, "category": "Первые блюда", "name": "Суп-лапша", "description": "Куриный бульон", "price": 120, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 210},
-        {"id": 3, "category": "Вторые блюда", "name": "Плов", "description": "Со свининой и морковью", "price": 180, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 420},
-        {"id": 4, "category": "Вторые блюда", "name": "Котлета по-киевски", "description": "С картофельным пюре", "price": 220, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 480},
-        {"id": 5, "category": "Напитки", "name": "Компот", "description": "Из сухофруктов", "price": 50, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 90},
-        {"id": 6, "category": "Десерты", "name": "Сырники", "description": "Со сгущёнкой", "price": 130, "image_url": "https://images.pexels.com/photos/1640777/pexels-photo-1640777.jpeg?auto=compress&cs=tinysrgb&w=150", "calories": 340},
-    ]
+    conn = pymysql.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT item_id as id, category_id as category, name, description, price, "
+                "NULL as image_url, NULL as calories FROM menu_items WHERE is_available = 1"
+            )
+            return cur.fetchall()
+    finally:
+        conn.close() 
 
 
 def verify_telegram_init_data(init_data: str) -> dict:
