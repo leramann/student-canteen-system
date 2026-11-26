@@ -2,7 +2,10 @@ import os
 import pymysql
 from aiohttp import web
 from pathlib import Path
+from dotenv import load_dotenv
 from ai_service import get_ai_recommendation
+
+load_dotenv(Path(__file__).parent / ".env")
 
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
