@@ -27,6 +27,14 @@ bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
 
+async def notify_order_ready(telegram_id: int, order_id: int) -> None:
+    """Send the customer a Telegram message after staff marks an order ready."""
+    await bot.send_message(
+        chat_id=telegram_id,
+        text=f"✅ Ваш заказ №{order_id} готов к выдаче!",
+    )
+
+
 @dp.message(CommandStart())
 async def command_start_handler(message: Message) -> None:
     user_name = message.from_user.first_name
@@ -51,7 +59,7 @@ async def main(*, web_server_started: bool = False) -> None:
 
     runner = None
     if not web_server_started:
-        app = create_app()
+        app = create_app(ready_notifier=notify_order_ready)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, WEB_HOST, WEB_PORT)

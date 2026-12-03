@@ -53,9 +53,16 @@ async def print_tunnel_output(process: asyncio.subprocess.Process) -> None:
             print(f"[ssh-tunnel] {text}")
 
 
+async def notify_order_ready(telegram_id: int, order_id: int) -> None:
+    # Import after the tunnel URL has been generated; main.py reads WEBAPP_URL on import.
+    import main as bot_app
+
+    await bot_app.notify_order_ready(telegram_id, order_id)
+
+
 async def run() -> None:
     tunnel_process = None
-    runner = web.AppRunner(create_app())
+    runner = web.AppRunner(create_app(ready_notifier=notify_order_ready))
     try:
         await runner.setup()
         site = web.TCPSite(runner, LOCAL_HOST, LOCAL_PORT)
