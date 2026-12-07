@@ -18,6 +18,7 @@ from aiohttp import web
 from dotenv import load_dotenv
 
 from ai_service import get_ai_recommendation
+from ml_wait_time import WaitTimePredictor
 from sprint2_services import (
     ACTIVE_ORDER_STATUSES,
     ValidationError,
@@ -37,6 +38,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 logger = logging.getLogger(__name__)
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 READY_NOTIFIER = web.AppKey("ready_notifier", object)
+_FORECAST_MODEL_CACHE: tuple[tuple, WaitTimePredictor, dict] | None = None
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
     "port": int(os.getenv("DB_PORT", "3306")),
@@ -623,12 +625,20 @@ async def queue_forecast_handler(request: web.Request) -> web.Response:
     _require_role(user, "staff", "admin")
     with _db_connect() as conn, conn.cursor() as cursor:
         cursor.execute(
-            """SELECT HOUR(o.created_at) AS hour,
-                      TIMESTAMPDIFF(MINUTE, o.created_at, h.changed_at) AS minutes
+            f"""SELECT o.order_id, HOUR(o.created_at) AS hour, o.created_at, h.changed_at,
+                      TIMESTAMPDIFF(MINUTE, o.created_at, h.changed_at) AS minutes,
+                      (SELECT COUNT(*) FROM orders earlier
+                       WHERE earlier.created_at >= o.created_at - INTERVAL 20 MINUTE
+                         AND earlier.created_at < o.created_at) AS active_orders,
+                      (SELECT COALESCE(SUM(oi.quantity), 1) FROM order_items oi
+                       WHERE oi.order_id = o.order_id) AS items_count,
+                      (SELECT COUNT(*) FROM orders current_orders
+                       WHERE current_orders.status IN ({ACTIVE_SQL})) AS current_active_orders
                FROM orders o JOIN order_status_history h ON h.order_id=o.order_id
                WHERE h.status='ready' AND h.changed_at IS NOT NULL
                  AND TIMESTAMPDIFF(MINUTE, o.created_at, h.changed_at) >= 0
-               ORDER BY o.created_at DESC LIMIT 1000"""
+               ORDER BY o.created_at DESC LIMIT 1000""",
+            ACTIVE_ORDER_STATUSES,
         )
         observations = cursor.fetchall()
     rows = [{"hour": int(r["hour"]), "minutes": float(r["minutes"])} for r in observations]
@@ -637,6 +647,37 @@ async def queue_forecast_handler(request: web.Request) -> web.Response:
     baseline = sum(row["minutes"] for row in rows) / len(rows) if rows else 5.0
     prediction = predict_for_hour(averages, current_hour, baseline)
     comparison = compare_hourly_forecast_to_baseline(rows)
+    training_rows = [
+        {
+            "created_at": row["created_at"],
+            "actual_wait_minutes": row["minutes"],
+            "active_orders": row["active_orders"],
+            "items_count": row["items_count"],
+        }
+        for row in observations
+        if row.get("created_at") is not None
+    ]
+    global _FORECAST_MODEL_CACHE
+    first = observations[0] if observations else {}
+    signature = (
+        len(training_rows), first.get("order_id"), first.get("changed_at"),
+    )
+    if _FORECAST_MODEL_CACHE is None or _FORECAST_MODEL_CACHE[0] != signature:
+        model = WaitTimePredictor()
+        ml_metrics = model.train(training_rows)
+        _FORECAST_MODEL_CACHE = (signature, model, ml_metrics)
+    else:
+        _, model, ml_metrics = _FORECAST_MODEL_CACHE
+    if model.is_trained:
+        prediction = model.predict(
+            active_orders=int(observations[0].get("current_active_orders") or 0),
+            items_count=1,
+        ) or prediction
+        comparison = {
+            "model_mae_minutes": ml_metrics["ml_mae"],
+            "baseline_mae_minutes": ml_metrics["baseline_mae"],
+            "beats_baseline": bool(ml_metrics["ml_mae"] < ml_metrics["baseline_mae"]),
+        }
     return web.json_response({
         "hour": current_hour,
         "estimated_wait_minutes": prediction,
@@ -644,6 +685,9 @@ async def queue_forecast_handler(request: web.Request) -> web.Response:
         "mae_minutes": comparison["model_mae_minutes"],
         "baseline_mae_minutes": comparison["baseline_mae_minutes"],
         "beats_baseline": comparison["beats_baseline"],
+        "ml_rmse_minutes": ml_metrics["ml_rmse"],
+        "baseline_rmse_minutes": ml_metrics["baseline_rmse"],
+        "model_name": "RandomForest" if model.is_trained else "Среднее по часу",
         "hourly_averages": {str(hour): round(value, 1) for hour, value in averages.items()},
     })
 

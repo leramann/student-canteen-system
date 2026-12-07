@@ -1,5 +1,5 @@
 from decimal import Decimal
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -161,6 +161,35 @@ async def test_queue_forecast_denies_student(monkeypatch):
     await client.start_server()
     try:
         assert (await client.get("/api/staff/queue/forecast")).status == 403
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_queue_forecast_uses_ml_when_real_training_history_is_sufficient(monkeypatch):
+    samples = []
+    start = datetime(2026, 11, 1, 9, 0)
+    for index in range(30):
+        created_at = start.replace(hour=9 + index % 9) + timedelta(days=index // 9)
+        active_orders = index % 10
+        items_count = 1 + index % 3
+        samples.append({
+            "hour": created_at.hour,
+            "created_at": created_at,
+            "minutes": 3 + active_orders * 1.2 + items_count * 0.8,
+            "active_orders": active_orders,
+            "items_count": items_count,
+        })
+    client = _client(monkeypatch, "staff", _RowsConnection([samples]))
+    await client.start_server()
+    try:
+        response = await client.get("/api/staff/queue/forecast")
+        data = await response.json()
+        assert response.status == 200
+        assert data["training_samples"] == 30
+        assert data["model_name"] == "RandomForest"
+        assert data["mae_minutes"] is not None
+        assert data["ml_rmse_minutes"] is not None
     finally:
         await client.close()
 
