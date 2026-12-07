@@ -9,7 +9,7 @@ const savedFavorites = (() => {
     try { return JSON.parse(localStorage.getItem('canteen_favorites') || '[]'); }
     catch { return []; }
 })();
-const state = { items: [], cart: [], orders: null, myOrdersLoading: false, managedOrders: null, managedOrdersLoading: false, adminItems: [], editingMenuItem: null, role: null, view: 'menu', activeCategory: 'all', favorites: savedFavorites };
+const state = { items: [], cart: [], orders: null, myOrdersLoading: false, managedOrders: null, managedOrdersLoading: false, adminItems: [], editingMenuItem: null, role: null, view: 'menu', activeCategory: 'all', favorites: savedFavorites, fulfillmentType: 'pickup' };
 const STATUS_LABELS = {
     new: 'Новый', accepted: 'Принят', cooking: 'Готовится', ready: 'Готов',
     picked_up: 'Выдан', cancelled: 'Отменён',
@@ -66,6 +66,7 @@ function configureTabs() {
     const adminTab = byId('tab-admin-menu');
     if (['staff', 'admin'].includes(state.role)) staffTab.classList.remove('hidden');
     if (state.role === 'admin') adminTab.classList.remove('hidden');
+    if (state.role === 'student') byId('cart-toggle').classList.remove('hidden');
     const roleLabels = { student: 'Студент', staff: 'Сотрудник столовой', admin: 'Администратор' };
     const roleIndicator = byId('role-indicator');
     if (roleIndicator && roleLabels[state.role]) {
@@ -185,25 +186,111 @@ function addToCart(item) {
 }
 
 function renderCart() {
-    const cart = byId('cart');
-    const list = byId('cart-items');
-    list.replaceChildren();
-    if (!state.cart.length) {
-        cart.classList.add('hidden');
+    const count = state.cart.reduce((sum, row) => sum + row.qty, 0);
+    const countBadge = byId('cart-count');
+    countBadge.textContent = count;
+    byId('cart-toggle').setAttribute('aria-label', `Корзина, ${count} товаров`);
+    byId('cart-toggle').classList.toggle('has-items', count > 0);
+    if (state.view === 'checkout') renderCheckout();
+}
+
+function refreshCartSummary() {
+    const total = state.cart.reduce((sum, row) => sum + Number(row.price) * row.qty, 0);
+    byId('checkout-total').textContent = total.toFixed(2).replace(/\.00$/, '');
+}
+
+function changeCartQuantity(itemId, delta) {
+    const row = state.cart.find(item => Number(item.id) === Number(itemId));
+    if (!row) return;
+    if (delta > 0 && row.qty >= 50) {
+        showMessage('Для одного блюда можно заказать не больше 50 порций.', 'warning');
         return;
     }
-    cart.classList.remove('hidden');
-    const total = state.cart.reduce((sum, row) => sum + Number(row.price) * row.qty, 0);
+    row.qty += delta;
+    if (row.qty <= 0) state.cart = state.cart.filter(item => Number(item.id) !== Number(itemId));
+    renderCart();
+}
+
+function renderCheckout() {
+    const container = byId('checkout-items');
+    container.replaceChildren();
+    const isEmpty = state.cart.length === 0;
+    byId('checkout-empty-state').classList.toggle('hidden', !isEmpty);
+    byId('checkout-details').classList.toggle('hidden', isEmpty);
+    if (isEmpty) return;
     for (const row of state.cart) {
-        const li = document.createElement('li');
-        const label = document.createElement('span');
-        label.textContent = `${row.name} × ${row.qty}`;
-        const amount = document.createElement('span');
-        amount.textContent = fmtPrice(Number(row.price) * row.qty);
-        li.append(label, amount);
-        list.appendChild(li);
+        const line = document.createElement('article');
+        line.className = 'checkout-item';
+        const details = document.createElement('div');
+        details.className = 'checkout-item-details';
+        const name = document.createElement('strong');
+        name.textContent = row.name;
+        const price = document.createElement('small');
+        price.textContent = `${fmtPrice(row.price)} за шт. · ${fmtPrice(Number(row.price) * row.qty)}`;
+        details.append(name, price);
+        const controls = document.createElement('div');
+        controls.className = 'quantity-controls';
+        const minus = document.createElement('button');
+        minus.type = 'button';
+        minus.textContent = '−';
+        minus.setAttribute('aria-label', `Уменьшить количество: ${row.name}`);
+        minus.addEventListener('click', () => changeCartQuantity(row.id, -1));
+        const quantity = document.createElement('span');
+        quantity.textContent = row.qty;
+        const plus = document.createElement('button');
+        plus.type = 'button';
+        plus.textContent = '+';
+        plus.setAttribute('aria-label', `Увеличить количество: ${row.name}`);
+        plus.addEventListener('click', () => changeCartQuantity(row.id, 1));
+        controls.append(minus, quantity, plus);
+        line.append(details, controls);
+        container.appendChild(line);
     }
-    byId('cart-total').textContent = total.toFixed(2).replace(/\.00$/, '');
+    refreshCartSummary();
+}
+
+function formatLocalDateTime(date) {
+    const pad = value => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function setPickupTimeDefault() {
+    const now = new Date();
+    const min = new Date(now.getTime() + 5 * 60 * 1000);
+    byId('pickup-time').min = formatLocalDateTime(min);
+
+    const suggested = new Date(now.getTime() + 15 * 60 * 1000);
+    suggested.setSeconds(0, 0);
+    suggested.setMinutes(Math.ceil(suggested.getMinutes() / 15) * 15);
+    const openMinutes = 8 * 60 + 30;
+    const closeMinutes = 19 * 60;
+    const suggestedMinutes = suggested.getHours() * 60 + suggested.getMinutes();
+    if (suggestedMinutes < openMinutes) {
+        suggested.setHours(8, 30, 0, 0);
+    } else if (suggestedMinutes > closeMinutes) {
+        suggested.setDate(suggested.getDate() + 1);
+        suggested.setHours(8, 30, 0, 0);
+    }
+    byId('pickup-time').value = formatLocalDateTime(suggested);
+}
+
+function updateFulfillmentFields() {
+    const selected = document.querySelector('input[name="fulfillment-type"]:checked');
+    state.fulfillmentType = selected?.value || 'pickup';
+    const pickupField = byId('pickup-time-field');
+    const pickupInput = byId('pickup-time');
+    const pickupSelected = state.fulfillmentType === 'pickup';
+    pickupField.classList.toggle('hidden', !pickupSelected);
+    pickupInput.required = pickupSelected;
+}
+
+function openCheckout() {
+    renderCheckout();
+    if (state.cart.length) {
+        setPickupTimeDefault();
+        updateFulfillmentFields();
+    }
+    switchView('checkout');
 }
 
 async function checkout() {
@@ -212,17 +299,29 @@ async function checkout() {
         showMessage('Оформление заказа доступно при запуске приложения из Telegram.', 'warning');
         return;
     }
-    const button = byId('checkout-btn');
+    const button = byId('place-order-btn');
+    const pickupAt = state.fulfillmentType === 'pickup' ? byId('pickup-time').value : null;
+    if (state.fulfillmentType === 'pickup' && !pickupAt) {
+        showMessage('Выберите дату и время самовывоза.', 'warning');
+        return;
+    }
     button.disabled = true;
     try {
         const result = await apiFetch('/api/orders', {
             method: 'POST',
-            body: JSON.stringify({ items: state.cart.map(row => ({ item_id: Number(row.id), quantity: row.qty })) }),
+            body: JSON.stringify({
+                items: state.cart.map(row => ({ item_id: Number(row.id), quantity: row.qty })),
+                fulfillment_type: state.fulfillmentType,
+                pickup_at: pickupAt,
+            }),
         });
         const order = result.order;
         state.cart = [];
         renderCart();
-        showMessage(`Заказ №${order.order_id} создан. Вы №${order.queue_number} в очереди; ожидание примерно ${order.estimated_wait_minutes} мин.`, 'success');
+        const receiving = order.fulfillment_type === 'dine_in'
+            ? 'Обслуживание на месте'
+            : `Самовывоз к ${byId('pickup-time').value.replace('T', ' ')}`;
+        showMessage(`Заказ №${order.order_id} создан. ${receiving}. Вы №${order.queue_number} в очереди; ожидание примерно ${order.estimated_wait_minutes} мин. Оплата будет позже.`, 'success');
         switchView('orders');
         await loadMyOrders();
     } catch (error) {
@@ -268,14 +367,25 @@ function addOrderCard(container, order, { canRepeat = false, canChange = false }
     payment.className = 'payment-placeholder';
     payment.textContent = 'Оплата через приложение появится позже.';
     card.appendChild(payment);
+    if (order.fulfillment_type === 'dine_in') {
+        const receiving = document.createElement('small');
+        receiving.className = 'order-pickup-time';
+        receiving.textContent = 'На месте';
+        card.appendChild(receiving);
+    } else if (order.target_time) {
+        const pickup = document.createElement('small');
+        pickup.className = 'order-pickup-time';
+        pickup.textContent = `Самовывоз к ${new Date(order.target_time).toLocaleString('ru-RU')}`;
+        card.appendChild(pickup);
+    }
     if (order.created_at) {
         const created = document.createElement('small');
-        created.textContent = new Date(order.created_at).toLocaleString('ru-RU');
+        created.textContent = `Создан: ${new Date(order.created_at).toLocaleString('ru-RU')}`;
         card.appendChild(created);
     }
     if (canRepeat) {
         const repeat = document.createElement('button');
-        repeat.textContent = 'Повторить заказ';
+        repeat.textContent = 'Повторить в корзину';
         repeat.addEventListener('click', () => repeatOrder(order.order_id));
         card.appendChild(repeat);
     }
@@ -329,8 +439,15 @@ async function loadMyOrders() {
 async function repeatOrder(orderId) {
     try {
         const data = await apiFetch(`/api/my/orders/${orderId}/repeat`, { method: 'POST', body: '{}' });
-        showMessage(`Создан повторный заказ №${data.order.order_id}.`, 'success');
-        await loadMyOrders();
+        if (!Array.isArray(data.items) || !data.items.length) {
+            throw new Error('В исходном заказе нет доступных блюд для переноса.');
+        }
+        state.cart = data.items;
+        const pickupOption = document.querySelector('input[name="fulfillment-type"][value="pickup"]');
+        if (pickupOption) pickupOption.checked = true;
+        renderCart();
+        openCheckout();
+        showMessage('Состав перенесён в корзину. Выберите способ получения и подтвердите заказ.', 'success');
     } catch (error) {
         showMessage(error.message, 'error');
     }
@@ -368,8 +485,14 @@ async function loadQueueForecast() {
     const box = byId('queue-forecast');
     try {
         const data = await apiFetch('/api/staff/queue/forecast');
-        const mae = data.mae_minutes == null ? 'пока нет данных для MAE' : `MAE ${data.mae_minutes} мин`;
-        box.textContent = `Прогноз на ${data.hour}:00 — около ${data.estimated_wait_minutes} мин; ${mae} (${data.training_samples} наблюдений).`;
+        const modelMae = data.mae_minutes == null ? 'нет данных' : `${data.mae_minutes} мин`;
+        const baselineMae = data.baseline_mae_minutes == null ? 'нет данных' : `${data.baseline_mae_minutes} мин`;
+        const comparison = data.mae_minutes == null || data.baseline_mae_minutes == null
+            ? 'Недостаточно истории для сравнения.'
+            : data.beats_baseline
+                ? 'Модель точнее простого среднего.'
+                : 'Модель пока не точнее простого среднего.';
+        box.textContent = `Прогноз на ${data.hour}:00 — около ${data.estimated_wait_minutes} мин. MAE модели: ${modelMae}; MAE простого среднего: ${baselineMae}. ${comparison} Наблюдений: ${data.training_samples}.`;
     } catch (error) {
         box.textContent = error.message;
     }
@@ -486,7 +609,6 @@ function switchView(view) {
         button.classList.toggle('active', button.dataset.view === view);
     }
     byId('categories').classList.toggle('hidden', view !== 'menu');
-    byId('cart').classList.toggle('hidden', view !== 'menu' || state.cart.length === 0);
     if (view === 'orders') loadMyOrders();
     if (view === 'staff') loadManagedOrders();
     if (view === 'admin-menu') loadAdminMenu();
@@ -495,7 +617,13 @@ function switchView(view) {
 document.querySelectorAll('[data-view]').forEach(button => {
     button.addEventListener('click', () => switchView(button.dataset.view));
 });
-byId('checkout-btn').addEventListener('click', checkout);
+byId('cart-toggle').addEventListener('click', openCheckout);
+byId('place-order-btn').addEventListener('click', checkout);
+byId('back-to-menu-btn').addEventListener('click', () => switchView('menu'));
+byId('empty-cart-menu-btn').addEventListener('click', () => switchView('menu'));
+document.querySelectorAll('input[name="fulfillment-type"]').forEach(input => {
+    input.addEventListener('change', updateFulfillmentFields);
+});
 byId('admin-menu-form').addEventListener('submit', event => {
     event.preventDefault();
     if (state.editingMenuItem) {

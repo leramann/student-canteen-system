@@ -225,17 +225,27 @@ async def create_order_handler(request: web.Request) -> web.Response:
         requested_items = normalize_order_items(payload.get("items"))
     except ValidationError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc
+    fulfillment_type = payload.get("fulfillment_type", "pickup")
+    if not isinstance(fulfillment_type, str) or fulfillment_type not in {"pickup", "dine_in"}:
+        raise web.HTTPBadRequest(text="Выберите самовывоз или обслуживание на месте")
+    if fulfillment_type == "pickup" and "fulfillment_type" in payload and not payload.get("pickup_at"):
+        raise web.HTTPBadRequest(text="Укажите дату и время самовывоза")
     try:
-        pickup_at = validate_pickup_time(
-            payload.get("pickup_at"),
-            timezone_name=os.getenv("CANTEEN_TIMEZONE", "Europe/Moscow"),
-            opening_time=os.getenv("CANTEEN_OPEN_TIME", "07:00"),
-            closing_time=os.getenv("CANTEEN_CLOSE_TIME", "19:00"),
-        )
+        pickup_at = None
+        if fulfillment_type == "pickup":
+            pickup_at = validate_pickup_time(
+                payload.get("pickup_at"),
+                timezone_name=os.getenv("CANTEEN_TIMEZONE", "Europe/Moscow"),
+                opening_time=os.getenv("CANTEEN_OPEN_TIME", "08:30"),
+                closing_time=os.getenv("CANTEEN_CLOSE_TIME", "19:00"),
+            )
     except ValidationError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc
     try:
-        result = _place_order(int(user["user_id"]), requested_items, pickup_at=pickup_at)
+        order_options = {"pickup_at": pickup_at}
+        if "fulfillment_type" in payload:
+            order_options["fulfillment_type"] = fulfillment_type
+        result = _place_order(int(user["user_id"]), requested_items, **order_options)
     except LookupError as exc:
         raise web.HTTPConflict(text=str(exc)) from exc
     return web.json_response({"order": result}, status=201)
@@ -246,7 +256,12 @@ def _place_order(
     requested_items: list[dict[str, int]],
     *,
     pickup_at: datetime | None = None,
+    fulfillment_type: str = "pickup",
 ) -> dict:
+    if not isinstance(fulfillment_type, str) or fulfillment_type not in {"pickup", "dine_in"}:
+        raise ValueError("Unsupported fulfillment type")
+    if fulfillment_type == "dine_in":
+        pickup_at = None
     ids = [row["item_id"] for row in requested_items]
     placeholders = ",".join(["%s"] * len(ids))
     conn = _db_connect()
@@ -288,6 +303,10 @@ def _place_order(
                 (user_id, pickup_at, total),
             )
             order_id = int(cursor.lastrowid)
+            cursor.execute(
+                "UPDATE orders SET fulfillment_type = %s WHERE order_id = %s",
+                (fulfillment_type, order_id),
+            )
             cursor.executemany(
                 "INSERT INTO order_items (order_id, item_id, quantity, unit_price) VALUES (%s, %s, %s, %s)",
                 [
@@ -306,6 +325,7 @@ def _place_order(
             "total_amount": float(total),
             "queue_number": position,
             "estimated_wait_minutes": wait,
+            "fulfillment_type": fulfillment_type,
             "pickup_at": pickup_at.isoformat() + "Z" if pickup_at else None,
             "items": [
                 {"item_id": row["item_id"], "name": row["name"], "quantity": row["quantity"],
@@ -318,6 +338,35 @@ def _place_order(
         raise
     finally:
         conn.close()
+
+
+def create_telegram_order(
+    telegram_user: dict,
+    requested_items: list[dict[str, int]],
+    pickup_at: str,
+) -> dict:
+    """Create a student order from the Telegram chat FSM using live database data."""
+    if not pickup_at:
+        raise ValidationError("Для заказа из Telegram обязательно укажите время самовывоза")
+    normalized_items = normalize_order_items(requested_items)
+    normalized_pickup = validate_pickup_time(
+        pickup_at,
+        timezone_name=os.getenv("CANTEEN_TIMEZONE", "Europe/Moscow"),
+        opening_time=os.getenv("CANTEEN_OPEN_TIME", "08:30"),
+        closing_time=os.getenv("CANTEEN_CLOSE_TIME", "19:00"),
+    )
+
+    with _db_connect() as conn, conn.cursor() as cursor:
+        user = _get_app_user(cursor, telegram_user)
+        conn.commit()
+    if user.get("role") != "student":
+        raise PermissionError("Заказ через чат может оформить только студент")
+
+    return _place_order(
+        int(user["user_id"]),
+        normalized_items,
+        pickup_at=normalized_pickup,
+    )
 
 
 def _orders_for_user(user_id: int, *, active_only: bool = False, all_orders: bool = False) -> list[dict]:
@@ -334,7 +383,7 @@ def _orders_for_user(user_id: int, *, active_only: bool = False, all_orders: boo
     with _db_connect() as conn, conn.cursor() as cursor:
         cursor.execute(
             f"""SELECT o.order_id, o.user_id, u.full_name AS customer_name,
-                       o.status, o.target_time, o.total_amount, o.created_at
+                       o.status, o.fulfillment_type, o.target_time, o.total_amount, o.created_at
                 FROM orders o JOIN users u ON u.user_id=o.user_id{where}
                 ORDER BY o.created_at DESC, o.order_id DESC LIMIT 200""",
             params,
@@ -389,22 +438,35 @@ async def repeat_order_handler(request: web.Request) -> web.Response:
         source_id = int(request.match_info["order_id"])
         with _db_connect() as conn, conn.cursor() as cursor:
             cursor.execute(
-                "SELECT item_id, quantity FROM order_items WHERE order_id = %s "
-                "AND order_id IN (SELECT order_id FROM orders WHERE order_id = %s AND user_id = %s)",
-                (source_id, source_id, int(user["user_id"])),
+                """SELECT oi.item_id, oi.quantity, mi.name, mi.price, mi.is_available
+                   FROM order_items oi
+                   JOIN orders o ON o.order_id = oi.order_id
+                   JOIN menu_items mi ON mi.item_id = oi.item_id
+                   WHERE o.order_id = %s AND o.user_id = %s
+                   ORDER BY oi.order_item_id""",
+                (source_id, int(user["user_id"])),
             )
             rows = cursor.fetchall()
         if not rows:
             raise web.HTTPNotFound(text="Заказ не найден")
-        requested = normalize_order_items([
-            {"item_id": int(row["item_id"]), "quantity": int(row["quantity"])} for row in rows
-        ])
-        result = _place_order(int(user["user_id"]), requested)
+        unavailable = [row["name"] for row in rows if not row["is_available"]]
+        if unavailable:
+            raise web.HTTPConflict(
+                text=f"Нельзя перенести в корзину снятые с продажи блюда: {', '.join(unavailable)}"
+            )
+        items = [
+            {
+                "id": int(row["item_id"]),
+                "name": row["name"],
+                "price": float(row["price"]),
+                "qty": int(row["quantity"]),
+                "is_available": True,
+            }
+            for row in rows
+        ]
     except ValueError as exc:
         raise web.HTTPBadRequest(text="Некорректный номер заказа") from exc
-    except LookupError as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
-    return web.json_response({"order": result}, status=201)
+    return web.json_response({"items": items})
 
 
 async def staff_orders_handler(request: web.Request) -> web.Response:

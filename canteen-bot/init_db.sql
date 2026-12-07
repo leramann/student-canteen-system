@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS canteen_db.orders (
   order_id INT NOT NULL AUTO_INCREMENT,
   user_id INT NOT NULL,
   status ENUM('new', 'accepted', 'cooking', 'ready', 'picked_up', 'cancelled') NOT NULL DEFAULT 'new',
+  fulfillment_type ENUM('pickup', 'dine_in') NOT NULL DEFAULT 'pickup',
   target_time DATETIME NULL DEFAULT NULL,
   total_amount DECIMAL(10,2) NULL DEFAULT '0.00',
   created_at DATETIME NULL DEFAULT CURRENT_TIMESTAMP,

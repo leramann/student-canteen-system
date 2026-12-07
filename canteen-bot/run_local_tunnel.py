@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from aiohttp import web
+from aiogram.types import MenuButtonWebApp, WebAppInfo
 
 from web_server import create_app
 
@@ -90,6 +91,17 @@ async def run() -> None:
 
         output_task = asyncio.create_task(print_tunnel_output(tunnel_process))
         import main as bot_app
+
+        try:
+            await bot_app.bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Перейти в веб-апп",
+                    web_app=WebAppInfo(url=public_url),
+                )
+            )
+            print("Кнопка веб-приложения в меню бота обновлена.")
+        except Exception as exc:
+            print(f"Не удалось обновить кнопку меню Telegram ({type(exc).__name__}).")
 
         try:
             await bot_app.main(web_server_started=True)

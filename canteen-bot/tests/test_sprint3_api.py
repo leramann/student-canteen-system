@@ -1,9 +1,13 @@
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import web_server
+
+
+def _future_pickup_date() -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=2)).date().isoformat()
 
 
 class _PlaceOrderCursor:
@@ -80,6 +84,86 @@ def test_place_order_persists_pickup_time_and_price_snapshot(monkeypatch):
     assert connection.closed
 
 
+class _TelegramUserCursor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+class _TelegramUserConnection:
+    def __init__(self):
+        self.committed = False
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.closed = True
+        return False
+
+    def cursor(self):
+        return _TelegramUserCursor()
+
+    def commit(self):
+        self.committed = True
+
+
+def test_create_telegram_order_uses_live_student_profile_and_order_service(monkeypatch):
+    connection = _TelegramUserConnection()
+    calls = {}
+    monkeypatch.setattr(web_server, "_db_connect", lambda: connection)
+    monkeypatch.setattr(
+        web_server,
+        "_get_app_user",
+        lambda cursor, telegram_user: {"user_id": 17, "role": "student"},
+    )
+
+    def fake_place_order(user_id, items, *, pickup_at=None):
+        calls.update(user_id=user_id, items=items, pickup_at=pickup_at)
+        return {"order_id": 88, "queue_number": 3, "total_amount": 240.0}
+
+    monkeypatch.setattr(web_server, "_place_order", fake_place_order)
+    pickup_date = _future_pickup_date()
+
+    result = web_server.create_telegram_order(
+        {"id": 123456, "first_name": "Студент"},
+        [{"item_id": 5, "quantity": 2}],
+        f"{pickup_date}T10:00:00+03:00",
+    )
+
+    assert result["order_id"] == 88
+    assert calls["user_id"] == 17
+    assert calls["items"] == [{"item_id": 5, "quantity": 2}]
+    assert calls["pickup_at"] is not None
+    assert connection.committed
+    assert connection.closed
+
+
+def test_create_telegram_order_rejects_staff_profile(monkeypatch):
+    connection = _TelegramUserConnection()
+    monkeypatch.setattr(web_server, "_db_connect", lambda: connection)
+    monkeypatch.setattr(
+        web_server,
+        "_get_app_user",
+        lambda cursor, telegram_user: {"user_id": 17, "role": "staff"},
+    )
+    monkeypatch.setattr(
+        web_server,
+        "_place_order",
+        lambda *_args, **_kwargs: pytest.fail("staff must not create a student order"),
+    )
+
+    with pytest.raises(PermissionError, match="только студент"):
+        web_server.create_telegram_order(
+            {"id": 123456, "first_name": "Сотрудник"},
+            [{"item_id": 5, "quantity": 1}],
+            f"{_future_pickup_date()}T10:00:00+03:00",
+        )
+
+
 @pytest.mark.asyncio
 async def test_create_order_passes_validated_pickup_time_to_backend(monkeypatch):
     monkeypatch.setattr(
@@ -94,11 +178,12 @@ async def test_create_order_passes_validated_pickup_time_to_backend(monkeypatch)
     monkeypatch.setattr(web_server, "_place_order", fake_place_order)
     client = TestClient(TestServer(web_server.create_app()))
     await client.start_server()
+    pickup_date = _future_pickup_date()
 
     try:
         response = await client.post(
             "/api/orders",
-            json={"items": [{"item_id": 5, "quantity": 2}], "pickup_at": "2026-12-04T10:00:00+03:00"},
+            json={"items": [{"item_id": 5, "quantity": 2}], "pickup_at": f"{pickup_date}T10:00:00+03:00"},
         )
 
         assert response.status == 201
@@ -116,11 +201,12 @@ async def test_create_order_rejects_pickup_outside_canteen_hours(monkeypatch):
     )
     client = TestClient(TestServer(web_server.create_app()))
     await client.start_server()
+    pickup_date = _future_pickup_date()
 
     try:
         response = await client.post(
             "/api/orders",
-            json={"items": [{"item_id": 5}], "pickup_at": "2026-12-04T22:00:00+03:00"},
+            json={"items": [{"item_id": 5}], "pickup_at": f"{pickup_date}T22:00:00+03:00"},
         )
 
         assert response.status == 400
