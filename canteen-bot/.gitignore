@@ -5,6 +5,8 @@ __pycache__/
 venv/
 .idea/
 .vscode/
+.git/
+
 # Test coverage
 .coverage
 htmlcov/
