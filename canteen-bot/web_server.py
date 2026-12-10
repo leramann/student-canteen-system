@@ -59,24 +59,17 @@ def _decimal_json(value):
     return float(value) if isinstance(value, Decimal) else value
 
 
-def fetch_menu_from_db(available_only: bool = True) -> list[dict]:
-    where = "WHERE mi.is_available = 1" if available_only else ""
-    with _db_connect() as conn, conn.cursor() as cursor:
-        cursor.execute(
-            f"""SELECT mi.item_id AS id, mi.category_id, c.title AS category, mi.name,
-                       mi.description, mi.price, mi.avg_prep_time_mins,
-                       mi.is_available, mi.image_id AS image_url
-                FROM menu_items mi
-                JOIN categories c ON c.category_id = mi.category_id
-                {where}
-                ORDER BY c.category_id, mi.name"""
-        )
-        rows = cursor.fetchall()
-    for row in rows:
-        row["price"] = float(row["price"])
-        row["avg_prep_time_mins"] = int(row["avg_prep_time_mins"] or 5)
-        row["is_available"] = bool(row["is_available"])
-    return rows
+def fetch_menu_from_db():
+    conn = pymysql.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT item_id as id, category_id as category, name, description, price, "
+                "NULL as image_url, NULL as calories FROM menu_items WHERE is_available = 1"
+            )
+            return cur.fetchall()
+    finally:
+        conn.close() 
 
 
 def verify_telegram_init_data(init_data: str) -> dict:
