@@ -27,8 +27,7 @@ def validate_pickup_time(
 ) -> datetime | None:
     """Validate ISO pickup datetime; return a UTC-naive value for MySQL DATETIME.
 
-    `None` is accepted temporarily for older clients that do not send a pickup time.
-    New Telegram FSM clients should always send an ISO 8601 datetime.
+    `None` is accepted for dine-in orders, which do not require a pickup time.
     """
     if raw_value is None:
         return None

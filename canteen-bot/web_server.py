@@ -342,35 +342,6 @@ def _place_order(
         conn.close()
 
 
-def create_telegram_order(
-    telegram_user: dict,
-    requested_items: list[dict[str, int]],
-    pickup_at: str,
-) -> dict:
-    """Create a student order from the Telegram chat FSM using live database data."""
-    if not pickup_at:
-        raise ValidationError("Для заказа из Telegram обязательно укажите время самовывоза")
-    normalized_items = normalize_order_items(requested_items)
-    normalized_pickup = validate_pickup_time(
-        pickup_at,
-        timezone_name=os.getenv("CANTEEN_TIMEZONE", "Europe/Moscow"),
-        opening_time=os.getenv("CANTEEN_OPEN_TIME", "08:30"),
-        closing_time=os.getenv("CANTEEN_CLOSE_TIME", "19:00"),
-    )
-
-    with _db_connect() as conn, conn.cursor() as cursor:
-        user = _get_app_user(cursor, telegram_user)
-        conn.commit()
-    if user.get("role") != "student":
-        raise PermissionError("Заказ через чат может оформить только студент")
-
-    return _place_order(
-        int(user["user_id"]),
-        normalized_items,
-        pickup_at=normalized_pickup,
-    )
-
-
 def _orders_for_user(user_id: int, *, active_only: bool = False, all_orders: bool = False) -> list[dict]:
     conditions = []
     params: list = []
