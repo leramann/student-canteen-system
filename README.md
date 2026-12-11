@@ -53,7 +53,7 @@ Compose запускает бота и MariaDB, ждёт готовности б
 
 После запуска получить отчёт по синтетической истории можно командой:
 
-       docker compose -p canteen-sprint4-demo -f docker-compose.yml -f docker-compose.demo.yml exec web python history/evaluate_ml.py
+       docker compose -p canteen-sprint4-demo -f docker-compose.yml -f docker-compose.demo.yml exec web python -m history.evaluate_ml
 
 В защите нужно назвать эти данные синтетическими: они показывают демонстрационную работу модели и не являются измерением на реальных заказах.
 
@@ -63,7 +63,7 @@ Compose запускает бота и MariaDB, ждёт готовности б
 
        py -m pytest --cov=. --cov-report=term-missing --cov-fail-under=80
 
-Последняя локальная проверка: 107 тестов прошли, покрытие production-кода — 83%.
+Последняя локальная проверка: 157 тестов прошли, покрытие production-кода — 85%.
 
 ## Сценарий демонстрации
 
