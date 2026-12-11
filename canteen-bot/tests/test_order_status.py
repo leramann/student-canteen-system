@@ -1,5 +1,4 @@
 import pytest
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import web_server
@@ -9,7 +8,7 @@ class FakeCursor:
         self.current_status = current_status
         self.rowcount = rowcount
         self.executed = []
-        
+
     def __enter__(self):
         return self
 
@@ -22,7 +21,10 @@ class FakeCursor:
     def fetchone(self):
         if self.current_status is None:
             return None
-        return {"status": self.current_status}
+        return {
+            "status": self.current_status,
+            "telegram_id": "123456789",
+        }
 
 class FakeConnection:
     def __init__(self, current_status="new", rowcount=1):
@@ -160,7 +162,7 @@ async def test_order_status_update_returns_400_for_invalid_status(monkeypatch):
 
     client = TestClient(TestServer(web_server.create_app()))
     await client.start_server()
-    
+
     try:
         response = await client.patch(
             "/api/staff/orders/1/status",

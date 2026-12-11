@@ -18,12 +18,12 @@ from aiohttp import web
 from dotenv import load_dotenv
 
 from ai_service import get_ai_recommendation
+from ml_wait_time import WaitTimePredictor
 from sprint2_services import (
     ACTIVE_ORDER_STATUSES,
     ValidationError,
     calculate_total,
     hourly_wait_averages,
-    mean_absolute_error,
     normalize_order_items,
     predict_for_hour,
     predict_wait_minutes,
@@ -31,11 +31,14 @@ from sprint2_services import (
     validate_menu_payload,
     validate_status_transition,
 )
+from sprint3_services import compare_hourly_forecast_to_baseline, validate_pickup_time
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 logger = logging.getLogger(__name__)
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+READY_NOTIFIER = web.AppKey("ready_notifier", object)
+_FORECAST_MODEL_CACHE: tuple[tuple, WaitTimePredictor, dict] | None = None
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
     "port": int(os.getenv("DB_PORT", "3306")),
@@ -59,17 +62,24 @@ def _decimal_json(value):
     return float(value) if isinstance(value, Decimal) else value
 
 
-def fetch_menu_from_db():
-    conn = pymysql.connect(**DB_CONFIG)
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT item_id as id, category_id as category, name, description, price, "
-                "NULL as image_url, NULL as calories FROM menu_items WHERE is_available = 1"
-            )
-            return cur.fetchall()
-    finally:
-        conn.close() 
+def fetch_menu_from_db(available_only: bool = False) -> list[dict]:
+    where = "WHERE mi.is_available = 1" if available_only else ""
+    with _db_connect() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            f"""SELECT mi.item_id AS id, mi.category_id, c.title AS category, mi.name,
+                       mi.description, mi.price, mi.avg_prep_time_mins,
+                       mi.is_available, mi.image_id AS image_url
+                FROM menu_items mi
+                JOIN categories c ON c.category_id = mi.category_id
+                {where}
+                ORDER BY c.category_id, mi.name"""
+        )
+        rows = cursor.fetchall()
+    for row in rows:
+        row["price"] = float(row["price"])
+        row["avg_prep_time_mins"] = int(row["avg_prep_time_mins"] or 5)
+        row["is_available"] = bool(row["is_available"])
+    return rows
 
 
 def verify_telegram_init_data(init_data: str) -> dict:
@@ -116,19 +126,28 @@ def _init_data_from_request(request: web.Request, payload: dict | None = None) -
 def _get_app_user(cursor, telegram_user: dict) -> dict:
     """Map verified Telegram ID to the existing users.identifier column."""
     telegram_id = str(telegram_user["id"])
+    configured_role = _configured_demo_role(telegram_id)
     cursor.execute(
         "SELECT user_id, full_name, role FROM users WHERE identifier = %s LIMIT 1",
         (telegram_id,),
     )
     user = cursor.fetchone()
     if user:
+        # Privileged roles are granted only by server-side Telegram-ID allowlists.
+        # Never accept a role supplied by the browser.
+        if configured_role and user["role"] != configured_role:
+            cursor.execute(
+                "UPDATE users SET role = %s WHERE user_id = %s",
+                (configured_role, user["user_id"]),
+            )
+            user["role"] = configured_role
         return user
     first = str(telegram_user.get("first_name", "")).strip()
     last = str(telegram_user.get("last_name", "")).strip()
     full_name = " ".join(part for part in (first, last) if part) or "Пользователь Telegram"
     cursor.execute(
-        "INSERT IGNORE INTO users (full_name, identifier, role) VALUES (%s, %s, 'student')",
-        (full_name[:150], telegram_id),
+        "INSERT IGNORE INTO users (full_name, identifier, role) VALUES (%s, %s, %s)",
+        (full_name[:150], telegram_id, configured_role or "student"),
     )
     cursor.execute(
         "SELECT user_id, full_name, role FROM users WHERE identifier = %s LIMIT 1",
@@ -138,6 +157,17 @@ def _get_app_user(cursor, telegram_user: dict) -> dict:
     if not user:
         raise web.HTTPInternalServerError(text="Не удалось создать профиль пользователя")
     return user
+
+
+def _configured_demo_role(telegram_id: str) -> str | None:
+    """Return a privileged role only for IDs explicitly configured by the owner."""
+    staff_ids = {value.strip() for value in os.getenv("STAFF_TELEGRAM_IDS", "").split(",") if value.strip()}
+    admin_ids = {value.strip() for value in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if value.strip()}
+    if telegram_id in admin_ids:
+        return "admin"
+    if telegram_id in staff_ids:
+        return "staff"
+    return None
 
 
 def _authenticated_user(request: web.Request, payload: dict | None = None) -> dict:
@@ -177,6 +207,7 @@ async def health_handler(request: web.Request) -> web.Response:
 
 async def menu_handler(request: web.Request) -> web.Response:
     try:
+        # Keep unavailable dishes visible so students see why they cannot order them.
         return web.json_response({"items": fetch_menu_from_db()})
     except pymysql.MySQLError as exc:
         logger.exception("Ошибка загрузки меню")
@@ -196,14 +227,43 @@ async def create_order_handler(request: web.Request) -> web.Response:
         requested_items = normalize_order_items(payload.get("items"))
     except ValidationError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc
+    fulfillment_type = payload.get("fulfillment_type", "pickup")
+    if not isinstance(fulfillment_type, str) or fulfillment_type not in {"pickup", "dine_in"}:
+        raise web.HTTPBadRequest(text="Выберите самовывоз или обслуживание на месте")
+    if fulfillment_type == "pickup" and "fulfillment_type" in payload and not payload.get("pickup_at"):
+        raise web.HTTPBadRequest(text="Укажите дату и время самовывоза")
     try:
-        result = _place_order(int(user["user_id"]), requested_items)
+        pickup_at = None
+        if fulfillment_type == "pickup":
+            pickup_at = validate_pickup_time(
+                payload.get("pickup_at"),
+                timezone_name=os.getenv("CANTEEN_TIMEZONE", "Europe/Moscow"),
+                opening_time=os.getenv("CANTEEN_OPEN_TIME", "08:30"),
+                closing_time=os.getenv("CANTEEN_CLOSE_TIME", "19:00"),
+            )
+    except ValidationError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    try:
+        order_options = {"pickup_at": pickup_at}
+        if "fulfillment_type" in payload:
+            order_options["fulfillment_type"] = fulfillment_type
+        result = _place_order(int(user["user_id"]), requested_items, **order_options)
     except LookupError as exc:
         raise web.HTTPConflict(text=str(exc)) from exc
     return web.json_response({"order": result}, status=201)
 
 
-def _place_order(user_id: int, requested_items: list[dict[str, int]]) -> dict:
+def _place_order(
+    user_id: int,
+    requested_items: list[dict[str, int]],
+    *,
+    pickup_at: datetime | None = None,
+    fulfillment_type: str = "pickup",
+) -> dict:
+    if not isinstance(fulfillment_type, str) or fulfillment_type not in {"pickup", "dine_in"}:
+        raise ValueError("Unsupported fulfillment type")
+    if fulfillment_type == "dine_in":
+        pickup_at = None
     ids = [row["item_id"] for row in requested_items]
     placeholders = ",".join(["%s"] * len(ids))
     conn = _db_connect()
@@ -240,10 +300,15 @@ def _place_order(user_id: int, requested_items: list[dict[str, int]]) -> dict:
             position = queue_position(active_before + 1)
             wait = predict_wait_minutes(prep_minutes, active_before)
             cursor.execute(
-                "INSERT INTO orders (user_id, status, total_amount) VALUES (%s, 'new', %s)",
-                (user_id, total),
+                "INSERT INTO orders (user_id, status, target_time, total_amount) "
+                "VALUES (%s, 'new', %s, %s)",
+                (user_id, pickup_at, total),
             )
             order_id = int(cursor.lastrowid)
+            cursor.execute(
+                "UPDATE orders SET fulfillment_type = %s WHERE order_id = %s",
+                (fulfillment_type, order_id),
+            )
             cursor.executemany(
                 "INSERT INTO order_items (order_id, item_id, quantity, unit_price) VALUES (%s, %s, %s, %s)",
                 [
@@ -262,6 +327,8 @@ def _place_order(user_id: int, requested_items: list[dict[str, int]]) -> dict:
             "total_amount": float(total),
             "queue_number": position,
             "estimated_wait_minutes": wait,
+            "fulfillment_type": fulfillment_type,
+            "pickup_at": pickup_at.isoformat() + "Z" if pickup_at else None,
             "items": [
                 {"item_id": row["item_id"], "name": row["name"], "quantity": row["quantity"],
                  "unit_price": float(row["price"]), "line_total": float(row["price"] * row["quantity"])}
@@ -289,7 +356,7 @@ def _orders_for_user(user_id: int, *, active_only: bool = False, all_orders: boo
     with _db_connect() as conn, conn.cursor() as cursor:
         cursor.execute(
             f"""SELECT o.order_id, o.user_id, u.full_name AS customer_name,
-                       o.status, o.target_time, o.total_amount, o.created_at
+                       o.status, o.fulfillment_type, o.target_time, o.total_amount, o.created_at
                 FROM orders o JOIN users u ON u.user_id=o.user_id{where}
                 ORDER BY o.created_at DESC, o.order_id DESC LIMIT 200""",
             params,
@@ -319,7 +386,10 @@ def _orders_for_user(user_id: int, *, active_only: bool = False, all_orders: boo
         order["user_id"] = int(order["user_id"])
         order["total_amount"] = float(order["total_amount"] or 0)
         order["created_at"] = order["created_at"].isoformat() if order["created_at"] else None
-        order["target_time"] = order["target_time"].isoformat() if order["target_time"] else None
+        # MySQL DATETIME has no timezone; all new pickup values are stored as UTC.
+        order["target_time"] = (
+            order["target_time"].isoformat() + "Z" if order["target_time"] else None
+        )
         order["items"] = items_by_order[order["order_id"]]
     return orders
 
@@ -341,22 +411,35 @@ async def repeat_order_handler(request: web.Request) -> web.Response:
         source_id = int(request.match_info["order_id"])
         with _db_connect() as conn, conn.cursor() as cursor:
             cursor.execute(
-                "SELECT item_id, quantity FROM order_items WHERE order_id = %s "
-                "AND order_id IN (SELECT order_id FROM orders WHERE order_id = %s AND user_id = %s)",
-                (source_id, source_id, int(user["user_id"])),
+                """SELECT oi.item_id, oi.quantity, mi.name, mi.price, mi.is_available
+                   FROM order_items oi
+                   JOIN orders o ON o.order_id = oi.order_id
+                   JOIN menu_items mi ON mi.item_id = oi.item_id
+                   WHERE o.order_id = %s AND o.user_id = %s
+                   ORDER BY oi.order_item_id""",
+                (source_id, int(user["user_id"])),
             )
             rows = cursor.fetchall()
         if not rows:
             raise web.HTTPNotFound(text="Заказ не найден")
-        requested = normalize_order_items([
-            {"item_id": int(row["item_id"]), "quantity": int(row["quantity"])} for row in rows
-        ])
-        result = _place_order(int(user["user_id"]), requested)
+        unavailable = [row["name"] for row in rows if not row["is_available"]]
+        if unavailable:
+            raise web.HTTPConflict(
+                text=f"Нельзя перенести в корзину снятые с продажи блюда: {', '.join(unavailable)}"
+            )
+        items = [
+            {
+                "id": int(row["item_id"]),
+                "name": row["name"],
+                "price": float(row["price"]),
+                "qty": int(row["quantity"]),
+                "is_available": True,
+            }
+            for row in rows
+        ]
     except ValueError as exc:
         raise web.HTTPBadRequest(text="Некорректный номер заказа") from exc
-    except LookupError as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
-    return web.json_response({"order": result}, status=201)
+    return web.json_response({"items": items})
 
 
 async def staff_orders_handler(request: web.Request) -> web.Response:
@@ -392,9 +475,14 @@ async def update_order_status_handler(request: web.Request) -> web.Response:
     except ValueError as exc:
         raise web.HTTPBadRequest(text="Некорректный номер заказа") from exc
     conn = _db_connect()
+    telegram_id = None
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT status FROM orders WHERE order_id = %s FOR UPDATE", (order_id,))
+            cursor.execute(
+                "SELECT o.status, u.identifier AS telegram_id FROM orders o "
+                "JOIN users u ON u.user_id=o.user_id WHERE o.order_id=%s FOR UPDATE",
+                (order_id,),
+            )
             row = cursor.fetchone()
             if not row:
                 raise web.HTTPNotFound(text="Заказ не найден")
@@ -402,6 +490,7 @@ async def update_order_status_handler(request: web.Request) -> web.Response:
                 validate_status_transition(row["status"], new_status)
             except ValidationError as exc:
                 raise web.HTTPConflict(text=str(exc)) from exc
+            telegram_id = str(row["telegram_id"])
             cursor.execute(
                 "UPDATE orders SET status = %s WHERE order_id = %s AND status = %s",
                 (new_status, order_id, row["status"]),
@@ -418,6 +507,13 @@ async def update_order_status_handler(request: web.Request) -> web.Response:
         raise
     finally:
         conn.close()
+    if new_status == "ready" and telegram_id and telegram_id.isdigit():
+        notifier = request.app.get(READY_NOTIFIER)
+        if notifier:
+            try:
+                await notifier(int(telegram_id), order_id)
+            except Exception:
+                logger.exception("Не удалось отправить Telegram-уведомление о готовности заказа %s", order_id)
     return web.json_response({"order_id": order_id, "status": new_status})
 
 
@@ -500,12 +596,20 @@ async def queue_forecast_handler(request: web.Request) -> web.Response:
     _require_role(user, "staff", "admin")
     with _db_connect() as conn, conn.cursor() as cursor:
         cursor.execute(
-            """SELECT HOUR(o.created_at) AS hour,
-                      TIMESTAMPDIFF(MINUTE, o.created_at, h.changed_at) AS minutes
+            f"""SELECT o.order_id, HOUR(o.created_at) AS hour, o.created_at, h.changed_at,
+                      TIMESTAMPDIFF(MINUTE, o.created_at, h.changed_at) AS minutes,
+                      (SELECT COUNT(*) FROM orders earlier
+                       WHERE earlier.created_at >= o.created_at - INTERVAL 20 MINUTE
+                         AND earlier.created_at < o.created_at) AS active_orders,
+                      (SELECT COALESCE(SUM(oi.quantity), 1) FROM order_items oi
+                       WHERE oi.order_id = o.order_id) AS items_count,
+                      (SELECT COUNT(*) FROM orders current_orders
+                       WHERE current_orders.status IN ({ACTIVE_SQL})) AS current_active_orders
                FROM orders o JOIN order_status_history h ON h.order_id=o.order_id
                WHERE h.status='ready' AND h.changed_at IS NOT NULL
                  AND TIMESTAMPDIFF(MINUTE, o.created_at, h.changed_at) >= 0
-               ORDER BY o.created_at DESC LIMIT 1000"""
+               ORDER BY o.created_at DESC LIMIT 1000""",
+            ACTIVE_ORDER_STATUSES,
         )
         observations = cursor.fetchall()
     rows = [{"hour": int(r["hour"]), "minutes": float(r["minutes"])} for r in observations]
@@ -513,21 +617,48 @@ async def queue_forecast_handler(request: web.Request) -> web.Response:
     current_hour = datetime.now().hour
     baseline = sum(row["minutes"] for row in rows) / len(rows) if rows else 5.0
     prediction = predict_for_hour(averages, current_hour, baseline)
-    # Leave-one-out error: each historical order is compared with the mean of
-    # other orders in the same hour, falling back to all remaining observations.
-    actual, predicted = [], []
-    for index, row in enumerate(rows):
-        others = rows[:index] + rows[index + 1:]
-        same_hour = [other["minutes"] for other in others if other["hour"] == row["hour"]]
-        comparison = same_hour or [other["minutes"] for other in others]
-        if comparison:
-            actual.append(row["minutes"])
-            predicted.append(sum(comparison) / len(comparison))
+    comparison = compare_hourly_forecast_to_baseline(rows)
+    training_rows = [
+        {
+            "created_at": row["created_at"],
+            "actual_wait_minutes": row["minutes"],
+            "active_orders": row["active_orders"],
+            "items_count": row["items_count"],
+        }
+        for row in observations
+        if row.get("created_at") is not None
+    ]
+    global _FORECAST_MODEL_CACHE
+    first = observations[0] if observations else {}
+    signature = (
+        len(training_rows), first.get("order_id"), first.get("changed_at"),
+    )
+    if _FORECAST_MODEL_CACHE is None or _FORECAST_MODEL_CACHE[0] != signature:
+        model = WaitTimePredictor()
+        ml_metrics = model.train(training_rows)
+        _FORECAST_MODEL_CACHE = (signature, model, ml_metrics)
+    else:
+        _, model, ml_metrics = _FORECAST_MODEL_CACHE
+    if model.is_trained:
+        prediction = model.predict(
+            active_orders=int(observations[0].get("current_active_orders") or 0),
+            items_count=1,
+        ) or prediction
+        comparison = {
+            "model_mae_minutes": ml_metrics["ml_mae"],
+            "baseline_mae_minutes": ml_metrics["baseline_mae"],
+            "beats_baseline": bool(ml_metrics["ml_mae"] < ml_metrics["baseline_mae"]),
+        }
     return web.json_response({
         "hour": current_hour,
         "estimated_wait_minutes": prediction,
         "training_samples": len(rows),
-        "mae_minutes": mean_absolute_error(actual, predicted) if actual else None,
+        "mae_minutes": comparison["model_mae_minutes"],
+        "baseline_mae_minutes": comparison["baseline_mae_minutes"],
+        "beats_baseline": comparison["beats_baseline"],
+        "ml_rmse_minutes": ml_metrics["ml_rmse"],
+        "baseline_rmse_minutes": ml_metrics["baseline_rmse"],
+        "model_name": "RandomForest" if model.is_trained else "Среднее по часу",
         "hourly_averages": {str(hour): round(value, 1) for hour, value in averages.items()},
     })
 
@@ -537,7 +668,7 @@ async def ai_handler(request: web.Request) -> web.Response:
     query = str(payload.get("query", ""))[:500]
     cart = payload.get("cart", [])
     try:
-        answer = await get_ai_recommendation(query, fetch_menu_from_db(), cart)
+        answer = await get_ai_recommendation(query, fetch_menu_from_db(available_only=True), cart)
     except Exception as exc:
         logger.exception("Ошибка AI-рекомендации")
         raise web.HTTPServiceUnavailable(text="Рекомендации временно недоступны") from exc
@@ -555,8 +686,9 @@ async def api_errors(request: web.Request, handler):
         raise web.HTTPServiceUnavailable(text="База данных временно недоступна") from exc
 
 
-def create_app() -> web.Application:
+def create_app(*, ready_notifier=None) -> web.Application:
     app = web.Application(client_max_size=1_048_576, middlewares=[api_errors])
+    app[READY_NOTIFIER] = ready_notifier
     app.router.add_get("/", index_handler)
     app.router.add_get("/health", health_handler)
     app.router.add_get("/api/menu", menu_handler)

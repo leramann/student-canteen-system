@@ -116,6 +116,21 @@ header h1 { margin: 0 0 4px; font-size: 22px; }
 
 .card-price { font-weight: 700; font-size: 16px; }
 
+.card-unavailable {
+    opacity: 0.76;
+}
+
+.unavailable-button,
+.unavailable-button:disabled {
+    padding: 6px 12px;
+    border: 1px solid #c7beb6;
+    border-radius: 8px;
+    background: #eee9e4;
+    color: #766e67;
+    cursor: not-allowed;
+    font-weight: 600;
+}
+
 /* Кнопки в карточке */
 .add-to-cart-btn {
     padding: 6px 12px;
@@ -155,16 +170,81 @@ header h1 { margin: 0 0 4px; font-size: 22px; }
     border-top: 1px solid rgba(0,0,0,0.1);
     box-shadow: 0 -4px 12px rgba(0,0,0,0.08);
 }
-#cart ul { list-style: none; padding: 0; margin: 0 0 8px; max-height: 140px; overflow-y: auto; }
-#cart li { display: flex; justify-content: space-between; font-size: 14px; padding: 4px 0; }
+#cart h2 { margin: 0 0 4px; }
+#cart p { margin: 0 0 4px; color: var(--hint); font-size: 14px; }
 .cart-total { font-weight: 600; margin-bottom: 8px; }
-#checkout-btn {
+#checkout-btn, #place-order-btn {
     width: 100%;
     padding: 12px;
     border: none;
     border-radius: 10px;
     background: var(--btn);
     color: var(--btn-text);
+    font-size: 16px;
+    cursor: pointer;
+}
+
+#checkout-section { max-width: 680px; margin: 0 auto; }
+.checkout-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    margin: 8px 0;
+    border-radius: 10px;
+    background: var(--card);
+}
+.checkout-item-details { display: grid; gap: 4px; }
+.checkout-item-details small { color: var(--hint); }
+.quantity-controls { display: flex; align-items: center; gap: 12px; }
+.quantity-controls button {
+    width: 36px;
+    height: 36px;
+    border: 1px solid var(--btn);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--btn);
+    font-size: 20px;
+}
+.fulfillment-options {
+    display: grid;
+    gap: 12px;
+    margin: 20px 0;
+    padding: 14px;
+    border: 1px solid #e2d9d1;
+    border-radius: 12px;
+}
+.fulfillment-options label { display: flex; align-items: center; gap: 8px; }
+.fulfillment-options input { accent-color: var(--btn); }
+.pickup-time-field { display: grid; gap: 8px; margin-bottom: 18px; font-weight: 600; }
+.pickup-time-field input {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid #e2d9d1;
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--text);
+    font: inherit;
+}
+.pickup-time-field small { color: var(--hint); font-weight: 400; }
+.payment-placeholder-box {
+    padding: 14px;
+    margin: 18px 0;
+    border: 1px solid #e2d9d1;
+    border-radius: 12px;
+    background: var(--card);
+}
+.payment-placeholder-box h3 { margin: 0 0 6px; }
+.payment-placeholder-box p { margin: 0; color: var(--hint); }
+.checkout-actions { display: grid; gap: 10px; margin-bottom: 24px; }
+.secondary-button {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid var(--btn);
+    border-radius: 10px;
+    background: transparent;
+    color: var(--btn);
     font-size: 16px;
     cursor: pointer;
 }
@@ -225,7 +305,7 @@ header h1 { margin: 0 0 4px; font-size: 22px; }
 
 #ai-toggle {
     position: fixed;
-    right: 16px; bottom: 96px;
+    right: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
     width: 56px; height: 56px;
     border-radius: 50%;
     border: none;
@@ -236,6 +316,43 @@ header h1 { margin: 0 0 4px; font-size: 22px; }
     box-shadow: 0 4px 16px rgba(0,0,0,0.25);
     z-index: 50;
 }
+.floating-cart {
+    position: fixed;
+    left: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
+    width: 56px; height: 56px;
+    display: grid;
+    place-items: center;
+    border: none;
+    border-radius: 50%;
+    background: var(--btn);
+    color: var(--btn-text);
+    font-size: 24px;
+    cursor: pointer;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.25);
+    z-index: 50;
+}
+.floating-cart.has-items { background: #c96513; }
+.cart-badge {
+    position: absolute;
+    top: -3px; right: -3px;
+    min-width: 21px; height: 21px;
+    display: grid;
+    place-items: center;
+    padding: 0 5px;
+    border: 2px solid var(--bg);
+    border-radius: 12px;
+    background: #263442;
+    color: white;
+    font-size: 11px;
+    font-weight: 700;
+}
+.empty-cart {
+    padding: 18px;
+    border-radius: 12px;
+    background: var(--card);
+    color: var(--hint);
+}
+.empty-cart p { margin: 0 0 14px; }
 #ai-panel {
     position: fixed;
     left: 0; right: 0; bottom: 0;
