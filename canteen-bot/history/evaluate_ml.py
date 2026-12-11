@@ -1,4 +1,4 @@
-"""Evaluate the wait-time model on real, completed database orders (read-only)."""
+"""Evaluate the wait-time model on completed orders in the configured database."""
 
 from history.report_history import load_completed_orders
 from ml_wait_time import WaitTimePredictor
@@ -10,7 +10,7 @@ def run_evaluation() -> dict:
     metrics = predictor.train(history)
 
     print("ОЦЕНКА ПРОГНОЗА ВРЕМЕНИ ОЖИДАНИЯ")
-    print(f"Реальных завершённых заказов: {len(history)}")
+    print(f"Завершённых заказов в выборке: {len(history)}")
     if not predictor.is_trained:
         print("Для обучения RandomForest пока недостаточно истории (нужно не менее 10 заказов).")
         return metrics
