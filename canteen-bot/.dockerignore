@@ -1,0 +1,12 @@
+.env
+.git/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+tests/
+web_server_diff.txt
+*.diff
