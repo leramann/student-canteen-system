@@ -1,7 +1,6 @@
 services:
   web:
     build: .
-    container_name: canteen-bot-web
     restart: unless-stopped
     ports:
       - "8080:8080"
@@ -21,7 +20,6 @@ services:
 
   db:
     image: cr.yandex/mirror/library/mariadb:10.6
-    container_name: canteen-bot-db
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in canteen-bot/.env}

@@ -1,0 +1,6 @@
+# Use only with a fresh, separately named Compose project:
+# docker compose -p canteen-defense -f docker-compose.yml -f docker-compose.demo.yml up --build
+services:
+  db:
+    volumes:
+      - ./demo_seed.sql:/docker-entrypoint-initdb.d/02-demo-seed.sql:ro
